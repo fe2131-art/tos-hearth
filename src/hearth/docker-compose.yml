@@ -1,0 +1,140 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Hearth: a self-hosted household manager in a single container
+    # (contracts, warranties, travel plans, home repairs, rental
+    # properties, deadline reminders, documents inbox, property map),
+    # packaged unmodified from the official jaysbeekay/hearth
+    # Docker Hub image, version-pinned to the v0.21.0 tag for amd64
+    # and arm64 (Hub tag API, re-checked by Worker B 2026-12-18:
+    # manifest digest
+    # sha256:b1968b378862ef9141a212a8030dcb1d5ea83ad851b0f0a11498a63f3e22a587,
+    # amd64 189,686,349 B, arm64 194,497,403 B, pushed 2026-11-12),
+    # not latest. AGPL-3.0 licensed (see upstream-LICENSE.txt).
+    # One container, one published port: only the web UI (3000
+    # inside the container) is published, at <NAS>:19542.
+    # No external database is used: the SQLite database
+    # (/app/data/app.db, with -wal/-shm sidecars), uploads
+    # (/app/data/uploads) and local backups all live in /app/data
+    # (see below). No fixed default login: the first visit to
+    # /setup creates the first administrator account.
+    image: jaysbeekay/hearth:v0.21.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      # DATABASE_URL is set explicitly so the database lands in the
+      # TOS data folder. Upstream default is file:./data/app.db,
+      # resolved by the entrypoint relative to /app, i.e. the same
+      # /app/data/app.db; the explicit absolute path only makes the
+      # layout independent of that resolution. UPLOADS_DIR likewise
+      # defaults to ./data/uploads upstream; absolute here.
+      - DATABASE_URL=file:/app/data/app.db
+      - UPLOADS_DIR=/app/data/uploads
+      # APP_URL keeps its upstream default (http://localhost:3000):
+      # the NAS address is not known at packaging time.
+      # AUTH_SECRET is deliberately NOT set here: the wrapper below
+      # generates it once and persists it in the data folder (see the
+      # entrypoint). The upstream README requires it and suggests
+      # `openssl rand -base64 32`; a literal value must never be
+      # baked into the package (F10).
+      # ENCRYPTION_KEY is deliberately NOT set here: leaving it blank
+      # disables "bring your own key" cloud AI extraction and
+      # offsite (S3/SFTP) backups upstream, so both features stay off
+      # unless an admin sets a key later. Local Ollama extraction
+      # still works when OLLAMA_BASE_URL is set by the admin.
+      # SETUP_TOKEN is deliberately NOT set here: setting it would
+      # gate first-run setup behind a token the household does not
+      # know. Until the first account exists, /setup is reachable by
+      # anyone who can reach the server (upstream design); the
+      # household must create the administrator account right after
+      # the first start (disclosed in the .lang).
+      # SMTP_*, NTFY_*, OLLAMA_*, BACKUP_S3_*, BACKUP_SFTP_*,
+      # EMAIL_INGEST_* and BARCODE_LOOKUP_* are deliberately unset:
+      # every one of them is off by default upstream and is only
+      # contacted when an admin configures it (see api_disclosure).
+      # MAP_TILE_* are unset too: the property map then loads
+      # OpenStreetMap tiles by default (browser-side, see .lang).
+    # The TOS app data folder holds everything that must persist:
+    # the SQLite database (/app/data/app.db), uploads
+    # (/app/data/uploads), local backups (/app/data/backups) and the
+    # generated AUTH_SECRET (/app/data/.auth_secret, mode 600).
+    # Deleting the app data folder deletes the whole household
+    # database; back it up before upgrading.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/app/data
+    # Web UI only (3000 inside the container) at
+    # http://<NAS>:19542/. This is the only published port. The
+    # connection is plain HTTP, so use port 19542 on a trusted LAN
+    # only. There is no preset password and no account is packaged:
+    # the first visit to /setup asks for the administrator account.
+    ports:
+      - "19542:3000"
+    # user: "1000:1000" is DELIBERATE (V1 remediation). The image
+    # ships no USER directive (upstream Dockerfile, final stage
+    # defaults to root), so the explicit numeric user makes
+    # non-root execution certain. The upstream entrypoint
+    # (docker-entrypoint.sh) runs as root only to adopt /app/data
+    # ownership, then re-execs itself with su-exec node; when
+    # started as uid 1000 it skips the chown branch and runs the
+    # Prisma migration and the server directly as node (uid 1000).
+    # The app itself always runs as the unprivileged node user
+    # (uid 1000) per the upstream README and entrypoint comment
+    # (#160). All writes go to the volume above, so uid 1000 is
+    # expected to work; actual non-root startup is still TO BE
+    # CONFIRMED by the live boot check. The app needs no root-only
+    # operation: port 3000 is unprivileged. No privileged mode, host
+    # networking or device access is needed. This non-root user is
+    # disclosed in the .lang in all 26 languages and in the
+    # submission Remarks. No secrets are set here on purpose:
+    # AUTH_SECRET is generated by the wrapper below.
+    user: "1000:1000"
+    # First-start wrapper. AUTH_SECRET signs session JWTs and is
+    # required by the app (upstream README: generate with
+    # `openssl rand -base64 32`). This wrapper generates one random
+    # key once into /app/data/.auth_secret (mode 600, never
+    # overwritten, so sessions keep working across restarts and
+    # upgrades) and exports it, then execs the stock entrypoint
+    # unchanged, so the entrypoint's own migration
+    # (`prisma migrate deploy`) and server start still run.
+    # No HOME handling is needed: the image sets HOME=/home/node
+    # (Dockerfile ENV), the app user's own home, so nothing tries
+    # to write under /root after privileges are dropped (D18: the
+    # entrypoint touches no /root path; it only stats/chowns
+    # /app/data and the database file). All $$ in this block are
+    # deliberate: TOS renders $$ as $ (shell variables), so a bare
+    # $ here would be emptied by the installer. Follows the
+    # Biblionox SECRETS_KEY wrapper precedent.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        if [ ! -s /app/data/.auth_secret ]; then
+          secret=$$(head -c 32 /dev/urandom | base64 | tr -d '\n')
+          printf '%s' "$$secret" > /app/data/.auth_secret
+          chmod 600 /app/data/.auth_secret
+        fi
+        export AUTH_SECRET="$$(cat /app/data/.auth_secret)"
+        exec /app/docker-entrypoint.sh
+    # Healthcheck: the image ships NO HEALTHCHECK (Dockerfile has
+    # none) and the upstream compose example probes with
+    # `wget -qO- http://localhost:3000/api/health`. GET /api/health
+    # is public (PUBLIC_PATHS, no session needed) and answers 200
+    # {"status":"ok"} only when the server can read its SQLite
+    # database, 503 otherwise. node is the image's own runtime, so
+    # this probe uses node fetch (Kinboard/Biblionox precedent)
+    # instead of relying on wget being present in the image.
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # NO custom command (deliberate). The stock entrypoint runs the
+    # Prisma migration and then `exec node server.js` itself.
+
+x-app-meta:
+  web:
+    port: 19542
+    protocol: http
